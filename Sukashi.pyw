@@ -39,7 +39,7 @@ def create_icon_image(is_active: bool) -> Image.Image:
     return img
 
 
-class DesktopPeekTrayApp:
+class SukashiTrayApp:
     def __init__(self):
         self.is_transparent = False
         self.original_styles = {}
@@ -244,9 +244,9 @@ class DesktopPeekTrayApp:
         )
 
         self.icon = pystray.Icon(
-            name="DesktopPeek",
+            name="Sukashi",
             icon=self.icon_normal,
-            title="Desktop Peek (Alt×2で透過 / Alt・Escで解除)",
+            title="Sukashi (Alt×2で透過 / Alt・Escで解除)",
             menu=menu,
         )
 
@@ -254,5 +254,5 @@ class DesktopPeekTrayApp:
 
 
 if __name__ == "__main__":
-    app = DesktopPeekTrayApp()
+    app = SukashiTrayApp()
     app.run()
