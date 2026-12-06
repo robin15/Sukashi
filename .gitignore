@@ -1,0 +1,11 @@
+# 仮想環境
+.venv/
+
+# Pythonキャッシュ
+__pycache__/
+*.pyc
+
+# PyInstallerのビルド成果物
+build/
+dist/
+*.spec

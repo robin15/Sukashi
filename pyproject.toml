@@ -1,0 +1,12 @@
+[project]
+name = "sukashi"
+version = "0.1.0"
+description = "Altキー2回連打でウィンドウを透過し、デスクトップへアクセスするWindows常駐ツール"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pillow",
+    "pynput",
+    "pystray",
+    "pywin32",
+]
