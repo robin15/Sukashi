@@ -2,6 +2,7 @@ import time
 import math
 import atexit
 import threading
+import win32api
 import win32gui
 import win32con
 from pynput import keyboard, mouse
@@ -10,9 +11,15 @@ import pystray
 
 # 設定値
 DOUBLE_TAP_INTERVAL = 0.4    # Alt連打の許容間隔（秒）
+MAX_TAP_DURATION = 0.25      # 1回のAlt押下がこれ以上長い場合は連打とみなさない（秒）
 DOUBLE_CLICK_INTERVAL = 0.5  # ダブルクリックの許容間隔（秒）
 DOUBLE_CLICK_DISTANCE = 10   # ダブルクリックの許容移動距離（px）
-TRANSPARENT_ALPHA = 35       # 透過時の不透明度（0:完全透明 〜 255:不透明）
+TRANSPARENT_ALPHA = 35       # 透過開始時の不透明度（0:完全透明 〜 255:不透明）
+
+# スクロールによる透過度調整設定
+SCROLL_ALPHA_STEP = 15       # 1ノッチあたりの不透明度変化量
+MIN_ALPHA = 0                # 最小不透明度（0で完全透明）
+MAX_ALPHA = 255              # 最大不透明度（255で完全不透明）
 
 # フェードアニメーション設定
 FADE_DURATION = 0.25         # 透過にかける時間（秒）※大きいほどゆっくり
@@ -43,12 +50,17 @@ class SukashiTrayApp:
     def __init__(self):
         self.is_transparent = False
         self.original_styles = {}
+        self.current_alpha = TRANSPARENT_ALPHA
         self.lock = threading.Lock()
-        self.anim_id = 0  # アニメーション中断判定用ID
+        self.anim_id = 0
 
         # Alt連打検知用
         self.alt_pressed = False
-        self.last_alt_time = 0.0
+        self.alt_canceled = False
+        self.alt_press_time = 0.0
+        self.alt_press_hwnd = None
+        self.last_alt_tap_time = 0.0
+        self.last_alt_tap_hwnd = None
 
         # ダブルクリック検知用
         self.last_click_time = 0.0
@@ -80,6 +92,21 @@ class SukashiTrayApp:
             self.icon.icon = self.icon_active if self.is_transparent else self.icon_normal
             self.icon.update_menu()
 
+    def _reset_alt_state(self):
+        self.last_alt_tap_time = 0.0
+        self.last_alt_tap_hwnd = None
+
+    def _apply_alpha_to_windows(self, hwnds, alpha):
+        """指定されたウィンドウ群に不透明度を適用する（ロック取得済み前提）"""
+        for hwnd in hwnds:
+            if win32gui.IsWindow(hwnd):
+                try:
+                    win32gui.SetLayeredWindowAttributes(
+                        hwnd, 0, alpha, win32con.LWA_ALPHA
+                    )
+                except Exception:
+                    pass
+
     def _animate_fade_out(self, hwnds, current_anim_id):
         """別スレッドで不透明度を段階的に下げる"""
         step_interval = FADE_DURATION / FADE_STEPS
@@ -87,21 +114,13 @@ class SukashiTrayApp:
         for step in range(1, FADE_STEPS + 1):
             time.sleep(step_interval)
             with self.lock:
-                # 途中で解除された場合は即座に中断
                 if self.anim_id != current_anim_id or not self.is_transparent:
                     return
 
                 progress = step / FADE_STEPS
                 alpha = int(255 - (255 - TRANSPARENT_ALPHA) * progress)
-
-                for hwnd in hwnds:
-                    if win32gui.IsWindow(hwnd):
-                        try:
-                            win32gui.SetLayeredWindowAttributes(
-                                hwnd, 0, alpha, win32con.LWA_ALPHA
-                            )
-                        except Exception:
-                            pass
+                self.current_alpha = alpha
+                self._apply_alpha_to_windows(hwnds, alpha)
 
     def make_windows_transparent(self):
         with self.lock:
@@ -118,7 +137,6 @@ class SukashiTrayApp:
 
                         new_style = ex_style | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT
                         win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, new_style)
-                        # 最初は不透明(255)のままスタイルだけ適用
                         win32gui.SetLayeredWindowAttributes(
                             hwnd, 0, 255, win32con.LWA_ALPHA
                         )
@@ -128,11 +146,11 @@ class SukashiTrayApp:
 
             win32gui.EnumWindows(enum_callback, None)
             self.is_transparent = True
+            self.current_alpha = 255
             self.anim_id += 1
             current_id = self.anim_id
             self._update_tray_state()
 
-        # フェード処理をバックグラウンドスレッドで開始
         threading.Thread(
             target=self._animate_fade_out,
             args=(target_hwnds, current_id),
@@ -144,7 +162,6 @@ class SukashiTrayApp:
             if not self.is_transparent:
                 return
 
-            # 進行中のフェードアニメーションをキャンセル
             self.anim_id += 1
 
             for hwnd, orig_style in self.original_styles.items():
@@ -169,30 +186,59 @@ class SukashiTrayApp:
 
     def on_key_press(self, key):
         if key == keyboard.Key.esc:
+            self._reset_alt_state()
             if self.is_transparent:
-                self.last_alt_time = 0.0
                 self.restore_windows()
             return
 
         if key in (keyboard.Key.alt_l, keyboard.Key.alt_r):
             if not self.alt_pressed:
                 self.alt_pressed = True
+                self.alt_canceled = False
+                self.alt_press_time = time.time()
+                current_hwnd = win32gui.GetForegroundWindow()
+                self.alt_press_hwnd = current_hwnd
+
+                win32api.GetAsyncKeyState(win32con.VK_TAB)
 
                 if self.is_transparent:
-                    self.last_alt_time = 0.0
+                    self._reset_alt_state()
+                    self.alt_canceled = True
                     self.restore_windows()
                     return
 
-                now = time.time()
-                if now - self.last_alt_time <= DOUBLE_TAP_INTERVAL:
-                    self.last_alt_time = 0.0
+                if (
+                    self.alt_press_time - self.last_alt_tap_time <= DOUBLE_TAP_INTERVAL
+                    and current_hwnd == self.last_alt_tap_hwnd
+                ):
+                    self._reset_alt_state()
+                    self.alt_canceled = True
                     self.make_windows_transparent()
-                else:
-                    self.last_alt_time = now
+        else:
+            if self.alt_pressed:
+                self.alt_canceled = True
+            self._reset_alt_state()
 
     def on_key_release(self, key):
         if key in (keyboard.Key.alt_l, keyboard.Key.alt_r):
-            self.alt_pressed = False
+            if self.alt_pressed:
+                self.alt_pressed = False
+                now = time.time()
+                hold_duration = now - self.alt_press_time
+                current_hwnd = win32gui.GetForegroundWindow()
+
+                tab_used = (win32api.GetAsyncKeyState(win32con.VK_TAB) & 0x8001) != 0
+
+                if (
+                    not self.alt_canceled
+                    and not tab_used
+                    and hold_duration <= MAX_TAP_DURATION
+                    and current_hwnd == self.alt_press_hwnd
+                ):
+                    self.last_alt_tap_time = now
+                    self.last_alt_tap_hwnd = current_hwnd
+                else:
+                    self._reset_alt_state()
 
     def on_mouse_click(self, x, y, button, pressed):
         if not self.is_transparent:
@@ -214,6 +260,27 @@ class SukashiTrayApp:
             self.last_click_time = now
             self.last_click_pos = (x, y)
 
+    def on_mouse_scroll(self, x, y, dx, dy):
+        """透過モード中にマウスホイールで透過度をリアルタイム調整する"""
+        if not self.is_transparent or dy == 0:
+            return
+
+        with self.lock:
+            if not self.is_transparent:
+                return
+
+            # フェードアニメーション中であれば中断して手動調整を優先
+            self.anim_id += 1
+
+            # dy < 0 (下スクロール) で透過度を上げる(alpha減少)
+            # dy > 0 (上スクロール) で透過度を下げる(alpha増加)
+            delta = SCROLL_ALPHA_STEP if dy > 0 else -SCROLL_ALPHA_STEP
+            new_alpha = max(MIN_ALPHA, min(MAX_ALPHA, self.current_alpha + delta))
+
+            if new_alpha != self.current_alpha:
+                self.current_alpha = new_alpha
+                self._apply_alpha_to_windows(self.original_styles.keys(), new_alpha)
+
     def quit_app(self, icon, item):
         self.restore_windows()
         if self.kb_listener:
@@ -229,7 +296,10 @@ class SukashiTrayApp:
             on_press=self.on_key_press,
             on_release=self.on_key_release
         )
-        self.ms_listener = mouse.Listener(on_click=self.on_mouse_click)
+        self.ms_listener = mouse.Listener(
+            on_click=self.on_mouse_click,
+            on_scroll=self.on_mouse_scroll,
+        )
         self.kb_listener.start()
         self.ms_listener.start()
 
@@ -246,7 +316,7 @@ class SukashiTrayApp:
         self.icon = pystray.Icon(
             name="Sukashi",
             icon=self.icon_normal,
-            title="Sukashi (Alt×2で透過 / Alt・Escで解除)",
+            title="Sukashi (Alt×2で透過 / ホイールで調整 / Alt・Escで解除)",
             menu=menu,
         )
 
