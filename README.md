@@ -46,7 +46,7 @@ pip install pywin32 pynput pystray pillow
 ### 2. 起動
 
 ```powershell
-pythonw desktop_peek.pyw
+pythonw Sukashi.pyw
 
 ```
 
@@ -58,20 +58,20 @@ pythonw desktop_peek.pyw
 
 ```powershell
 pip install pyinstaller
-python -m PyInstaller --onefile --noconsole --name AltPeek desktop_peek.pyw
+python -m PyInstaller --onefile --noconsole --name Sukashi Sukashi.pyw
 
 ```
 
-ビルドが完了すると、`dist\AltPeek.exe` が生成されます。
+ビルドが完了すると、`dist\Sukashi.exe` が生成されます。
 
 ### Windows起動時の自動実行
 
 1. `Win + R` を押し、`shell:startup` と入力して Enter。
-2. `AltPeek.exe` のショートカットを作成し、開いたスタートアップフォルダに配置。
+2. `Sukashi.exe` のショートカットを作成し、開いたスタートアップフォルダに配置。
 
 ## カスタマイズ
 
-`desktop_peek.pyw` 冒頭の定数を変更することで、好みに合わせて挙動を調整できます。
+`Sukashi.pyw` 冒頭の定数を変更することで、好みに合わせて挙動を調整できます。
 
 ```python
 DOUBLE_TAP_INTERVAL = 0.4    # Alt連打の許容間隔（秒）
