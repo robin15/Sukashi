@@ -22,8 +22,10 @@ MIN_ALPHA = 0                # 最小不透明度（0で完全透明）
 MAX_ALPHA = 255              # 最大不透明度（255で完全不透明）
 
 # フェードアニメーション設定
-FADE_DURATION = 0.25         # 透過にかける時間（秒）※大きいほどゆっくり
-FADE_STEPS = 12              # 変化の滑らかさ（ステップ数）
+FADE_OUT_DURATION = 0.25     # 透過開始にかける時間（秒）
+FADE_OUT_STEPS = 12          # 透過開始の滑らかさ（ステップ数）
+FADE_IN_DURATION = 0.12      # 透過解除にかける時間（秒）※開始より速く
+FADE_IN_STEPS = 8            # 透過解除の滑らかさ（ステップ数）
 
 EXCLUDED_CLASSES = {
     "Progman",
@@ -50,7 +52,7 @@ class SukashiTrayApp:
     def __init__(self):
         self.is_transparent = False
         self.original_styles = {}
-        self.current_alpha = TRANSPARENT_ALPHA
+        self.current_alpha = 255
         self.lock = threading.Lock()
         self.anim_id = 0
 
@@ -107,62 +109,40 @@ class SukashiTrayApp:
                 except Exception:
                     pass
 
-    def _animate_fade_out(self, hwnds, current_anim_id):
-        """別スレッドで不透明度を段階的に下げる"""
-        step_interval = FADE_DURATION / FADE_STEPS
+    def _animate_fade_out(self, hwnds, start_alpha, current_anim_id):
+        """別スレッドで不透明度を段階的に下げる（透過開始）"""
+        step_interval = FADE_OUT_DURATION / FADE_OUT_STEPS
 
-        for step in range(1, FADE_STEPS + 1):
+        for step in range(1, FADE_OUT_STEPS + 1):
             time.sleep(step_interval)
             with self.lock:
                 if self.anim_id != current_anim_id or not self.is_transparent:
                     return
 
-                progress = step / FADE_STEPS
-                alpha = int(255 - (255 - TRANSPARENT_ALPHA) * progress)
+                progress = step / FADE_OUT_STEPS
+                alpha = int(start_alpha - (start_alpha - TRANSPARENT_ALPHA) * progress)
                 self.current_alpha = alpha
                 self._apply_alpha_to_windows(hwnds, alpha)
 
-    def make_windows_transparent(self):
+    def _animate_fade_in(self, hwnds, start_alpha, current_anim_id):
+        """別スレッドで不透明度を段階的に戻す（透過解除）"""
+        step_interval = FADE_IN_DURATION / FADE_IN_STEPS
+
+        for step in range(1, FADE_IN_STEPS + 1):
+            time.sleep(step_interval)
+            with self.lock:
+                if self.anim_id != current_anim_id:
+                    return
+
+                progress = step / FADE_IN_STEPS
+                alpha = int(start_alpha + (255 - start_alpha) * progress)
+                self.current_alpha = alpha
+                self._apply_alpha_to_windows(hwnds, alpha)
+
+        # フェードイン完了後に元のウィンドウスタイルを復元
         with self.lock:
-            if self.is_transparent:
+            if self.anim_id != current_anim_id:
                 return
-
-            target_hwnds = []
-
-            def enum_callback(hwnd, _):
-                if self._is_target_window(hwnd):
-                    try:
-                        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
-                        self.original_styles[hwnd] = ex_style
-
-                        new_style = ex_style | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT
-                        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, new_style)
-                        win32gui.SetLayeredWindowAttributes(
-                            hwnd, 0, 255, win32con.LWA_ALPHA
-                        )
-                        target_hwnds.append(hwnd)
-                    except Exception:
-                        pass
-
-            win32gui.EnumWindows(enum_callback, None)
-            self.is_transparent = True
-            self.current_alpha = 255
-            self.anim_id += 1
-            current_id = self.anim_id
-            self._update_tray_state()
-
-        threading.Thread(
-            target=self._animate_fade_out,
-            args=(target_hwnds, current_id),
-            daemon=True,
-        ).start()
-
-    def restore_windows(self):
-        with self.lock:
-            if not self.is_transparent:
-                return
-
-            self.anim_id += 1
 
             for hwnd, orig_style in self.original_styles.items():
                 if win32gui.IsWindow(hwnd):
@@ -175,8 +155,94 @@ class SukashiTrayApp:
                         pass
 
             self.original_styles.clear()
+            self.current_alpha = 255
+
+    def make_windows_transparent(self):
+        with self.lock:
+            if self.is_transparent:
+                return
+
+            start_alpha = self.current_alpha if self.original_styles else 255
+            target_hwnds = []
+
+            def enum_callback(hwnd, _):
+                if self._is_target_window(hwnd):
+                    try:
+                        # フェードイン途中で再透過された場合は元のスタイルを保持
+                        if hwnd not in self.original_styles:
+                            ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+                            self.original_styles[hwnd] = ex_style
+                        else:
+                            ex_style = self.original_styles[hwnd]
+
+                        new_style = ex_style | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT
+                        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, new_style)
+                        win32gui.SetLayeredWindowAttributes(
+                            hwnd, 0, start_alpha, win32con.LWA_ALPHA
+                        )
+                        target_hwnds.append(hwnd)
+                    except Exception:
+                        pass
+
+            win32gui.EnumWindows(enum_callback, None)
+            self.is_transparent = True
+            self.current_alpha = start_alpha
+            self.anim_id += 1
+            current_id = self.anim_id
+            self._update_tray_state()
+
+        threading.Thread(
+            target=self._animate_fade_out,
+            args=(target_hwnds, start_alpha, current_id),
+            daemon=True,
+        ).start()
+
+    def restore_windows(self, immediate: bool = False):
+        with self.lock:
+            if not self.original_styles:
+                self.is_transparent = False
+                return
+            if not self.is_transparent and not immediate:
+                return
+
+            self.anim_id += 1
+            current_id = self.anim_id
             self.is_transparent = False
             self._update_tray_state()
+
+            # アプリ終了時などはアニメーションなしで即座に復元
+            if immediate:
+                for hwnd, orig_style in self.original_styles.items():
+                    if win32gui.IsWindow(hwnd):
+                        try:
+                            win32gui.SetLayeredWindowAttributes(
+                                hwnd, 0, 255, win32con.LWA_ALPHA
+                            )
+                            win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, orig_style)
+                        except Exception:
+                            pass
+                self.original_styles.clear()
+                self.current_alpha = 255
+                return
+
+            # クリック透過(WS_EX_TRANSPARENT)だけ先に解除し、操作性をすぐ戻す
+            for hwnd, orig_style in self.original_styles.items():
+                if win32gui.IsWindow(hwnd):
+                    try:
+                        win32gui.SetWindowLong(
+                            hwnd, win32con.GWL_EXSTYLE, orig_style | win32con.WS_EX_LAYERED
+                        )
+                    except Exception:
+                        pass
+
+            hwnds = list(self.original_styles.keys())
+            start_alpha = self.current_alpha
+
+        threading.Thread(
+            target=self._animate_fade_in,
+            args=(hwnds, start_alpha, current_id),
+            daemon=True,
+        ).start()
 
     def toggle_transparency(self, icon=None, item=None):
         if self.is_transparent:
@@ -269,11 +335,8 @@ class SukashiTrayApp:
             if not self.is_transparent:
                 return
 
-            # フェードアニメーション中であれば中断して手動調整を優先
             self.anim_id += 1
 
-            # dy < 0 (下スクロール) で透過度を上げる(alpha減少)
-            # dy > 0 (上スクロール) で透過度を下げる(alpha増加)
             delta = SCROLL_ALPHA_STEP if dy > 0 else -SCROLL_ALPHA_STEP
             new_alpha = max(MIN_ALPHA, min(MAX_ALPHA, self.current_alpha + delta))
 
@@ -282,7 +345,7 @@ class SukashiTrayApp:
                 self._apply_alpha_to_windows(self.original_styles.keys(), new_alpha)
 
     def quit_app(self, icon, item):
-        self.restore_windows()
+        self.restore_windows(immediate=True)
         if self.kb_listener:
             self.kb_listener.stop()
         if self.ms_listener:
@@ -290,7 +353,7 @@ class SukashiTrayApp:
         icon.stop()
 
     def run(self):
-        atexit.register(self.restore_windows)
+        atexit.register(lambda: self.restore_windows(immediate=True))
 
         self.kb_listener = keyboard.Listener(
             on_press=self.on_key_press,
